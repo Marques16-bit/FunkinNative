@@ -1,31 +1,17 @@
-# =============================================================================
-# build-apk.yml  ->  salvar como  .github/workflows/build-apk.yml
-#
-# LEIA ANTES
-# O FunkinNative é um port de PS4 (CMake + OpenOrbis, backend "orbis" do Lime,
-# renderer GNM). O repositório NÃO tem alvo Android: não há project.xml/hxp,
-# Gradle, AndroidManifest nem backend Android do Lime.
-#
-# Por isso este workflow compila o Funkin oficial, no commit fixado na linha
-# "third_party/funkin|..." de overlay/submodules.txt. Esse commit já tem alvo
-# Android próprio (hmm.json com extension-androidtools etc.).
-# O APK gerado é o jogo base: NÃO inclui o código de PS4 (GNM, DS4, menu de
-# mods nativo, etc.) e não usa o overlay/ nem os scripts .ps1 do repositório.
-# =============================================================================
 name: Build APK (Android)
 
 on:
   workflow_dispatch:
     inputs:
       haxe_version:
-        description: "Versão do Haxe (o zip não informa; a doc do Funkin usa 4.3.x)"
+        description: "Versão do Haxe (ex.: 4.3.7)"
         required: true
         default: "4.3.7"
         type: string
       ndk_version:
-        description: "NDK instalado pelo sdkmanager"
+        description: "Versão do NDK (ex.: 27.2.12479018 ou 28.1.13356709)"
         required: true
-        default: "29.0.13113456"
+        default: "27.2.12479018"
         type: string
       build_mode:
         description: "Tipo de build"
@@ -35,11 +21,6 @@ on:
         options:
           - release
           - debug
-  # push desligado de propósito: o build leva dezenas de minutos.
-  # Para ligar, tire o "#" das 3 linhas abaixo:
-  # push:
-  #   branches: [main]
-  #   paths: [".github/workflows/build-apk.yml"]
 
 permissions:
   contents: read
@@ -54,15 +35,13 @@ env:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 90
     env:
       HAXE_VERSION: ${{ inputs.haxe_version || '4.3.7' }}
-      NDK_VERSION: ${{ inputs.ndk_version || '29.0.13113456' }}
+      NDK_VERSION: ${{ inputs.ndk_version || '27.2.12479018' }}
       BUILD_MODE: ${{ inputs.build_mode || 'release' }}
 
     steps:
-      # Sem submódulos: o zip/repo não traz os commits deles. O Funkin é
-      # clonado no commit fixado em overlay/submodules.txt (passo abaixo).
       - name: Checkout do repositório
         uses: actions/checkout@v4
         with:
@@ -74,7 +53,6 @@ jobs:
           set -euo pipefail
           mkdir -p build-logs
           test -f overlay/submodules.txt || { echo "::error::overlay/submodules.txt não existe no repositório"; exit 1; }
-          # o arquivo começa com BOM UTF-8 e pode ter CRLF
           line="$(sed '1s/^\xEF\xBB\xBF//' overlay/submodules.txt | tr -d '\r' | grep '^third_party/funkin|' | head -n1 || true)"
           test -n "$line" || { echo "::error::linha third_party/funkin| não encontrada em overlay/submodules.txt"; exit 1; }
           IFS='|' read -r _path url sha <<< "$line"
@@ -119,7 +97,7 @@ jobs:
         run: |
           set -euo pipefail
           yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install "build-tools;35.0.0" "platforms;android-29" "platforms;android-35" "ndk;${NDK_VERSION}"
+          sdkmanager --install "platform-tools" "build-tools;35.0.0" "platforms;android-29" "platforms;android-35" "ndk;${NDK_VERSION}"
           test -d "$ANDROID_HOME/ndk/$NDK_VERSION" || { echo "::error::NDK $NDK_VERSION não foi instalado"; exit 1; }
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 

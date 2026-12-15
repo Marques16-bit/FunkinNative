@@ -1,0 +1,200 @@
+# =============================================================================
+# build-apk.yml  ->  salvar como  .github/workflows/build-apk.yml
+#
+# LEIA ANTES
+# O FunkinNative é um port de PS4 (CMake + OpenOrbis, backend "orbis" do Lime,
+# renderer GNM). O repositório NÃO tem alvo Android: não há project.xml/hxp,
+# Gradle, AndroidManifest nem backend Android do Lime.
+#
+# Por isso este workflow compila o Funkin oficial, no commit fixado na linha
+# "third_party/funkin|..." de overlay/submodules.txt. Esse commit já tem alvo
+# Android próprio (hmm.json com extension-androidtools etc.).
+# O APK gerado é o jogo base: NÃO inclui o código de PS4 (GNM, DS4, menu de
+# mods nativo, etc.) e não usa o overlay/ nem os scripts .ps1 do repositório.
+# =============================================================================
+name: Build APK (Android)
+
+on:
+  workflow_dispatch:
+    inputs:
+      haxe_version:
+        description: "Versão do Haxe (o zip não informa; a doc do Funkin usa 4.3.x)"
+        required: true
+        default: "4.3.7"
+        type: string
+      ndk_version:
+        description: "NDK instalado pelo sdkmanager"
+        required: true
+        default: "29.0.13113456"
+        type: string
+      build_mode:
+        description: "Tipo de build"
+        required: true
+        default: "release"
+        type: choice
+        options:
+          - release
+          - debug
+  # push desligado de propósito: o build leva dezenas de minutos.
+  # Para ligar, tire o "#" das 3 linhas abaixo:
+  # push:
+  #   branches: [main]
+  #   paths: [".github/workflows/build-apk.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FUNKIN_DIR: funkin-src
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      HAXE_VERSION: ${{ inputs.haxe_version || '4.3.7' }}
+      NDK_VERSION: ${{ inputs.ndk_version || '29.0.13113456' }}
+      BUILD_MODE: ${{ inputs.build_mode || 'release' }}
+
+    steps:
+      # Sem submódulos: o zip/repo não traz os commits deles. O Funkin é
+      # clonado no commit fixado em overlay/submodules.txt (passo abaixo).
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Ler o commit do Funkin em overlay/submodules.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build-logs
+          test -f overlay/submodules.txt || { echo "::error::overlay/submodules.txt não existe no repositório"; exit 1; }
+          # o arquivo começa com BOM UTF-8 e pode ter CRLF
+          line="$(sed '1s/^\xEF\xBB\xBF//' overlay/submodules.txt | tr -d '\r' | grep '^third_party/funkin|' | head -n1 || true)"
+          test -n "$line" || { echo "::error::linha third_party/funkin| não encontrada em overlay/submodules.txt"; exit 1; }
+          IFS='|' read -r _path url sha <<< "$line"
+          echo "FUNKIN_URL=$url" >> "$GITHUB_ENV"
+          echo "FUNKIN_SHA=$sha" >> "$GITHUB_ENV"
+          echo "Funkin: $url @ $sha"
+
+      - name: Clonar o Funkin no commit fixado (com assets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none "$FUNKIN_URL" "$FUNKIN_DIR"
+          cd "$FUNKIN_DIR"
+          git checkout --detach "$FUNKIN_SHA"
+          git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
+          git log -1 --format='HEAD %h %cs %s'
+
+      - name: Conferir se o commit tem o que o build Android precisa
+        shell: bash
+        working-directory: ${{ env.FUNKIN_DIR }}
+        run: |
+          set -euo pipefail
+          for f in project.hxp hmm.json; do
+            test -f "$f" || { echo "::error::$f não existe no commit $FUNKIN_SHA do Funkin"; exit 1; }
+          done
+          grep -qi android project.hxp || { echo "::error::project.hxp não menciona android neste commit: sem alvo Android"; exit 1; }
+          grep -q extension-androidtools hmm.json || { echo "::error::hmm.json sem extension-androidtools"; exit 1; }
+          test -n "$(ls -A assets 2>/dev/null)" || { echo "::error::pasta assets vazia (submódulo de assets não baixou)"; exit 1; }
+          echo "OK: project.hxp, hmm.json e assets presentes"
+
+      - name: JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK (command-line tools)
+        uses: android-actions/setup-android@v3
+
+      - name: Instalar build-tools, plataformas e NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "build-tools;35.0.0" "platforms;android-29" "platforms;android-35" "ndk;${NDK_VERSION}"
+          test -d "$ANDROID_HOME/ndk/$NDK_VERSION" || { echo "::error::NDK $NDK_VERSION não foi instalado"; exit 1; }
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Haxe
+        uses: krdlab/setup-haxe@v1
+        with:
+          haxe-version: ${{ env.HAXE_VERSION }}
+
+      - name: Instalar as libs do Funkin (hmm.json)
+        shell: bash
+        working-directory: ${{ env.FUNKIN_DIR }}
+        run: |
+          set -euo pipefail
+          haxelib setup "$HOME/haxelib"
+          haxelib --global install hmm --quiet
+          haxelib --global run hmm install 2>&1 | tee ../build-logs/hmm-install.log
+          haxelib list 2>&1 | tee ../build-logs/haxelib-list.log
+
+      - name: Configurar o Lime para Android
+        shell: bash
+        working-directory: ${{ env.FUNKIN_DIR }}
+        run: |
+          set -euo pipefail
+          haxelib run lime setup -y 2>&1 | tee ../build-logs/lime-setup.log
+          haxelib run lime config ANDROID_SDK "$ANDROID_HOME"
+          haxelib run lime config ANDROID_NDK_ROOT "$ANDROID_NDK_ROOT"
+          haxelib run lime config JAVA_HOME "$JAVA_HOME"
+          haxelib run lime config ANDROID_SETUP true
+
+      - name: Recompilar as bibliotecas nativas do Lime (Android)
+        shell: bash
+        working-directory: ${{ env.FUNKIN_DIR }}
+        run: |
+          set -euo pipefail
+          flag=""; [ "$BUILD_MODE" = "debug" ] && flag="-debug"
+          haxelib run lime rebuild android $flag 2>&1 | tee ../build-logs/lime-rebuild.log
+
+      - name: Compilar o APK
+        shell: bash
+        working-directory: ${{ env.FUNKIN_DIR }}
+        run: |
+          set -euo pipefail
+          haxelib run lime build android "-$BUILD_MODE" -v 2>&1 | tee ../build-logs/lime-build.log
+
+      - name: Juntar o(s) .apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p apk-out
+          find "$FUNKIN_DIR/export" -type f -name '*.apk' -exec cp -v {} apk-out/ \;
+          ls -lh apk-out
+          test -n "$(ls -A apk-out)" || { echo "::error::nenhum .apk em $FUNKIN_DIR/export. Veja o artefato build-logs"; exit 1; }
+          {
+            echo "### APK gerado"
+            echo "- Funkin: \`$FUNKIN_SHA\`  | modo: \`$BUILD_MODE\`  | Haxe: \`$HAXE_VERSION\`  | NDK: \`$NDK_VERSION\`"
+            ls -lh apk-out | sed 's/^/    /'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publicar o APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Funkin-android-apk
+          path: apk-out/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publicar os logs (roda mesmo se falhar)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build-logs/
+            funkin-src/hmm.json
+            funkin-src/export/**/reports/**
+            funkin-src/export/**/outputs/logs/**
+          if-no-files-found: ignore
+          retention-days: 14

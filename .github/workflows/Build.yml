@@ -1,17 +1,40 @@
+# =============================================================================
+# build-apk.yml  ->  salvar como  .github/workflows/build-apk.yml
+#
+# LEIA ANTES
+# O FunkinNative é um port de PS4 (CMake + OpenOrbis, backend "orbis" do Lime,
+# renderer GNM). O repositório NÃO tem alvo Android: não há project.xml/hxp,
+# Gradle, AndroidManifest nem backend Android do Lime.
+#
+# Por isso este workflow compila o Funkin oficial, no commit fixado na linha
+# "third_party/funkin|..." de overlay/submodules.txt. Esse commit já tem alvo
+# Android próprio (hmm.json com extension-androidtools etc.).
+# O APK gerado é o jogo base: NÃO inclui o código de PS4 (GNM, DS4, menu de
+# mods nativo, etc.) e não usa o overlay/ nem os scripts .ps1 do repositório.
+#
+# CORREÇÃO DESTA VERSÃO
+# O passo "Android SDK (command-line tools)" falhava com:
+#   Warning: Failed to find package 'tools'
+#   Error: The process '.../cmdline-tools/16.0/bin/sdkmanager' failed with exit code 1
+# Causa: android-actions/setup-android@v3 pede por padrão "tools platform-tools",
+# e o pacote "tools" não existe mais nos servidores do Google.
+# Correção: packages: '' (não instalar nada extra no setup). O platform-tools,
+# as build-tools, as plataformas e o NDK são instalados no passo seguinte.
+# =============================================================================
 name: Build APK (Android)
 
 on:
   workflow_dispatch:
     inputs:
       haxe_version:
-        description: "Versão do Haxe (ex.: 4.3.7)"
+        description: "Versão do Haxe (o zip não informa; a doc do Funkin usa 4.3.x)"
         required: true
         default: "4.3.7"
         type: string
       ndk_version:
-        description: "Versão do NDK (ex.: 27.2.12479018 ou 28.1.13356709)"
+        description: "NDK instalado pelo sdkmanager"
         required: true
-        default: "27.2.12479018"
+        default: "29.0.13113456"
         type: string
       build_mode:
         description: "Tipo de build"
@@ -21,6 +44,11 @@ on:
         options:
           - release
           - debug
+  # push desligado de propósito: o build leva dezenas de minutos.
+  # Para ligar, tire o "#" das 3 linhas abaixo:
+  # push:
+  #   branches: [main]
+  #   paths: [".github/workflows/build-apk.yml"]
 
 permissions:
   contents: read
@@ -35,13 +63,26 @@ env:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     env:
       HAXE_VERSION: ${{ inputs.haxe_version || '4.3.7' }}
-      NDK_VERSION: ${{ inputs.ndk_version || '27.2.12479018' }}
+      NDK_VERSION: ${{ inputs.ndk_version || '29.0.13113456' }}
       BUILD_MODE: ${{ inputs.build_mode || 'release' }}
 
     steps:
+      # Libera espaço no disco do runner (assets do Funkin + SDK + NDK + export
+      # são grandes). NÃO apaga /usr/local/lib/android: o setup-android usa o SDK
+      # que já vem no runner.
+      - name: Liberar espaço em disco
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      # Sem submódulos: o zip/repo não traz os commits deles. O Funkin é
+      # clonado no commit fixado em overlay/submodules.txt (passo abaixo).
       - name: Checkout do repositório
         uses: actions/checkout@v4
         with:
@@ -53,6 +94,7 @@ jobs:
           set -euo pipefail
           mkdir -p build-logs
           test -f overlay/submodules.txt || { echo "::error::overlay/submodules.txt não existe no repositório"; exit 1; }
+          # o arquivo começa com BOM UTF-8 e pode ter CRLF
           line="$(sed '1s/^\xEF\xBB\xBF//' overlay/submodules.txt | tr -d '\r' | grep '^third_party/funkin|' | head -n1 || true)"
           test -n "$line" || { echo "::error::linha third_party/funkin| não encontrada em overlay/submodules.txt"; exit 1; }
           IFS='|' read -r _path url sha <<< "$line"
@@ -67,7 +109,19 @@ jobs:
           git clone --filter=blob:none "$FUNKIN_URL" "$FUNKIN_DIR"
           cd "$FUNKIN_DIR"
           git checkout --detach "$FUNKIN_SHA"
-          git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
+          # Baixa os submódulos, exceto "art" (arte-fonte, não entra no APK;
+          # o .gitignore do repositório já trata third_party/funkin/art/ à parte).
+          if [ -f .gitmodules ]; then
+            for p in $(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}'); do
+              if [ "$p" = "art" ]; then
+                echo "Pulando submódulo: $p"
+                continue
+              fi
+              echo "Baixando submódulo: $p"
+              git submodule update --init --recursive --depth 1 -- "$p" \
+                || git submodule update --init --recursive -- "$p"
+            done
+          fi
           git log -1 --format='HEAD %h %cs %s'
 
       - name: Conferir se o commit tem o que o build Android precisa
@@ -89,8 +143,11 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      # packages: '' evita o erro "Failed to find package 'tools'" (ver topo).
       - name: Android SDK (command-line tools)
         uses: android-actions/setup-android@v3
+        with:
+          packages: ""
 
       - name: Instalar build-tools, plataformas e NDK
         shell: bash
@@ -121,7 +178,9 @@ jobs:
         working-directory: ${{ env.FUNKIN_DIR }}
         run: |
           set -euo pipefail
-          haxelib run lime setup -y 2>&1 | tee ../build-logs/lime-setup.log
+          # "lime setup" só cria o atalho "lime" no sistema; o workflow usa
+          # "haxelib run lime", então uma falha aqui não deve derrubar o build.
+          haxelib run lime setup -y 2>&1 | tee ../build-logs/lime-setup.log || echo "::warning::lime setup falhou (não é essencial)"
           haxelib run lime config ANDROID_SDK "$ANDROID_HOME"
           haxelib run lime config ANDROID_NDK_ROOT "$ANDROID_NDK_ROOT"
           haxelib run lime config JAVA_HOME "$JAVA_HOME"

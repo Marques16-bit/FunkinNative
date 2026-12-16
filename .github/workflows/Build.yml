@@ -39,6 +39,12 @@
 # Causa: o Lime do Funkin é instalado via Git e não traz o lime.ndll do Linux, que
 # todo comando "lime" precisa. Agora o workflow compila as ferramentas do hxcpp
 # e o lime.ndll do Linux (lime rebuild linux) antes de configurar o Lime.
+#
+# 4ª CORREÇÃO
+# O build do lime.ndll parava em "sh: 1: wayland-scanner: not found" (o SDL do Lime
+# gera os protocolos Wayland). Agora instala libwayland-bin, libwayland-dev,
+# wayland-protocols, libxkbcommon-dev, libdrm-dev e libgbm-dev, e o runner está fixo
+# em ubuntu-24.04 (o ubuntu-latest já é o 26.04, com GCC novo demais).
 # =============================================================================
 name: Build APK (Android)
 
@@ -81,7 +87,9 @@ env:
 
 jobs:
   build-apk:
-    runs-on: ubuntu-latest
+    # Fixado em 24.04 de propósito: o ubuntu-latest passou para o Ubuntu 26.04, cujo
+    # GCC novo costuma quebrar o código C/C++ antigo (SDL, hxcpp) ao compilar o lime.ndll.
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
       HAXE_VERSION: ${{ inputs.haxe_version || '4.3.7' }}
@@ -299,18 +307,24 @@ jobs:
         working-directory: ${{ env.FUNKIN_DIR }}
         run: |
           set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential libgl1-mesa-dev libglu1-mesa-dev \
-            libegl1-mesa-dev libasound2-dev libpulse-dev libdbus-1-dev libudev-dev \
-            libx11-dev libxext-dev libxi-dev libxrandr-dev libxinerama-dev \
-            libxcursor-dev libxss-dev libxxf86vm-dev libxfixes-dev
+          # o SDL do Lime gera os protocolos Wayland com o wayland-scanner (libwayland-bin)
+          sudo apt-get install -y -qq build-essential pkg-config \
+            libgl1-mesa-dev libglu1-mesa-dev libegl1-mesa-dev libasound2-dev libpulse-dev \
+            libdbus-1-dev libudev-dev libx11-dev libxext-dev libxi-dev libxrandr-dev \
+            libxinerama-dev libxcursor-dev libxss-dev libxxf86vm-dev libxfixes-dev \
+            libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libdrm-dev libgbm-dev
+          # opcionais (o SDL usa se existirem); não derrubam o passo se faltarem
+          sudo apt-get install -y -qq libdecor-0-dev libibus-1.0-dev libxtst-dev \
+            || echo "::warning::pacotes opcionais do SDL não instalados"
+          command -v wayland-scanner
           lime_dir="$(haxelib libpath lime)"; lime_dir="${lime_dir%/}"
           echo "Lime em: $lime_dir"
           # os fontes nativos do Lime ficam em submódulos; se o haxelib não os baixou, baixa aqui
           git -C "$lime_dir" submodule update --init --recursive 2>&1 | tail -n 5 || true
           if [ ! -f "$lime_dir/ndll/Linux64/lime.ndll" ]; then
-            { haxelib run lime rebuild linux -64 -release \
-                || haxelib run lime rebuild cpp; } 2>&1 | tr '\r' '\n' | tee ../build-logs/lime-host-ndll.log
+            haxelib run lime rebuild linux -64 -release 2>&1 | tr '\r' '\n' | tee ../build-logs/lime-host-ndll.log
           fi
           test -f "$lime_dir/ndll/Linux64/lime.ndll" \
             || { echo "::error::lime.ndll (Linux64) não foi gerado. Veja o artefato build-logs/lime-host-ndll.log"; exit 1; }

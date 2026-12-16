@@ -20,6 +20,15 @@
 # e o pacote "tools" não existe mais nos servidores do Google.
 # Correção: packages: '' (não instalar nada extra no setup). O platform-tools,
 # as build-tools, as plataformas e o NDK são instalados no passo seguinte.
+#
+# 2ª CORREÇÃO
+# O "hmm install" falhava no hxcpp:
+#   Could not checkout branch, tag or path "0376e9b9...": fatal: unable to read tree
+# Causa provável: o commit do hxcpp pedido pelo hmm.json do Funkin não existe no
+# clone normal de FunkinCrew/hxcpp. O passo "Validar os commits do hmm.json"
+# confere todas as libs git antes do hmm e, se um commit sumiu, troca pelo commit
+# do mesmo repositório que está em overlay/submodules.txt (ou para com erro claro).
+# A versão original do hmm.json fica em build-logs/hmm.original.json.
 # =============================================================================
 name: Build APK (Android)
 
@@ -163,6 +172,62 @@ jobs:
         with:
           haxe-version: ${{ env.HAXE_VERSION }}
 
+      # O hmm.json do commit fixado do Funkin pode apontar para um commit que não
+      # existe no clone normal do repositório (foi o caso de FunkinCrew/hxcpp@0376e9b9...:
+      # "fatal: unable to read tree"). Aqui cada dependência git é conferida ANTES do
+      # hmm. Se o commit sumiu, usa o commit do mesmo repositório listado em
+      # overlay/submodules.txt (o que o autor do port usou). Sem alternativa, para
+      # com um erro claro dizendo qual lib/commit é o problema.
+      - name: Validar os commits do hmm.json (e corrigir os que sumiram)
+        shell: bash
+        working-directory: ${{ env.FUNKIN_DIR }}
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          cp hmm.json ../build-logs/hmm.original.json
+          sed '1s/^\xEF\xBB\xBF//' ../overlay/submodules.txt | tr -d '\r' > "$RUNNER_TEMP/pins.txt"
+          norm() { printf '%s' "$1" | tr 'A-Z' 'a-z' | sed -E 's#\.git$##; s#/+$##'; }
+          has_ref() {
+            git -C "$1" rev-parse --verify --quiet "${2}^{commit}" > /dev/null \
+              || git -C "$1" rev-parse --verify --quiet "origin/${2}^{commit}" > /dev/null
+          }
+          total="$(jq '.dependencies | length' hmm.json)"
+          fixed=0; bad=0
+          for i in $(seq 0 $((total - 1))); do
+            [ "$(jq -r ".dependencies[$i].type" hmm.json)" = "git" ] || continue
+            name="$(jq -r ".dependencies[$i].name" hmm.json)"
+            url="$(jq -r ".dependencies[$i].url" hmm.json)"
+            ref="$(jq -r ".dependencies[$i].ref // empty" hmm.json)"
+            if [ -z "$ref" ]; then echo "SEM REF   $name (usa a branch padrão)"; continue; fi
+            tmp="$(mktemp -d)"
+            if git clone --quiet --no-checkout --filter=blob:none "$url" "$tmp" 2>> ../build-logs/hmm-check-clone.err && has_ref "$tmp" "$ref"; then
+              echo "OK        $name @ ${ref:0:10}"
+              rm -rf "$tmp"; continue
+            fi
+            # o commit existe no GitHub mas fora de qualquer branch/tag?
+            note=""
+            if git -C "$tmp" fetch --quiet --depth 1 origin "$ref" 2>/dev/null; then
+              note="(existe no GitHub, mas fora de qualquer branch/tag)"
+            fi
+            pin=""
+            while IFS='|' read -r _p u s || [ -n "${u:-}" ]; do
+              [ -n "${u:-}" ] || continue
+              if [ "$(norm "$u")" = "$(norm "$url")" ]; then pin="$s"; break; fi
+            done < "$RUNNER_TEMP/pins.txt"
+            rm -rf "$tmp"
+            if [ -n "$pin" ]; then
+              echo "::warning::$name: commit ${ref:0:10} do hmm.json não está no clone de $url $note. Usando ${pin:0:10} de overlay/submodules.txt"
+              jq --arg r "$pin" ".dependencies[$i].ref = \$r" hmm.json > hmm.json.tmp && mv hmm.json.tmp hmm.json
+              fixed=$((fixed + 1))
+            else
+              echo "::error::$name: commit $ref não está em $url $note e overlay/submodules.txt não tem outro commit para esse repositório"
+              bad=$((bad + 1))
+            fi
+          done
+          echo "Resumo: $fixed ref(s) corrigida(s), $bad sem solução"
+          [ "$bad" -eq 0 ] || exit 1
+
       - name: Instalar as libs do Funkin (hmm.json)
         shell: bash
         working-directory: ${{ env.FUNKIN_DIR }}
@@ -170,7 +235,10 @@ jobs:
           set -euo pipefail
           haxelib setup "$HOME/haxelib"
           haxelib --global install hmm --quiet
-          haxelib --global run hmm install 2>&1 | tee ../build-logs/hmm-install.log
+          # o sed tira as ~200 mil linhas de "1.2MB / 2.05MB (58%)" do log
+          haxelib --global run hmm install 2>&1 \
+            | sed -u -E '/^[0-9.]+ ?[KMG]?B \/ [0-9.]+ ?[KMG]?B \([0-9]+%\)$/d' \
+            | tee ../build-logs/hmm-install.log
           haxelib list 2>&1 | tee ../build-logs/haxelib-list.log
 
       - name: Configurar o Lime para Android

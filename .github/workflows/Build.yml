@@ -31,6 +31,14 @@
 # completo e, se preciso, monta um espelho local com o mesmo commit (ou usa o
 # commit de overlay/submodules.txt, ou para com erro claro).
 # O hmm.json original fica em build-logs/hmm.original.json.
+#
+# 3ª CORREÇÃO
+# "Configurar o Lime para Android" falhava com:
+#   Could not load lime.ndll. This file is provided with Lime's Haxelib releases,
+#   but not via Git ... Advanced users may run `lime rebuild cpp` instead.
+# Causa: o Lime do Funkin é instalado via Git e não traz o lime.ndll do Linux, que
+# todo comando "lime" precisa. Agora o workflow compila as ferramentas do hxcpp
+# e o lime.ndll do Linux (lime rebuild linux) antes de configurar o Lime.
 # =============================================================================
 name: Build APK (Android)
 
@@ -264,6 +272,49 @@ jobs:
             | sed -u -E '/^[0-9.]+ ?[KMG]?B \/ [0-9.]+ ?[KMG]?B \([0-9]+%\)$/d' \
             | tee ../build-logs/hmm-install.log
           haxelib list 2>&1 | tee ../build-logs/haxelib-list.log
+
+      # hxcpp e Lime vêm do Git (FunkinCrew), não de uma release do haxelib. Dois
+      # efeitos: (1) as ferramentas do hxcpp (run.n / hxcpp.n) não vêm compiladas
+      # (o README do FunkinCrew/hxcpp manda compilar tools/run e tools/hxcpp com
+      # "haxe compile.hxml"); (2) o Lime não traz o lime.ndll, e QUALQUER comando
+      # "lime" (config, setup, rebuild...) falha com "Could not load lime.ndll".
+      - name: Compilar as ferramentas do hxcpp (instalado via Git)
+        shell: bash
+        working-directory: ${{ env.FUNKIN_DIR }}
+        run: |
+          set -euo pipefail
+          hx="$(haxelib libpath hxcpp)"; hx="${hx%/}"
+          echo "hxcpp em: $hx"
+          for t in run hxcpp; do
+            if [ -f "$hx/tools/$t/compile.hxml" ]; then
+              echo "== haxe compile.hxml em tools/$t =="
+              ( cd "$hx/tools/$t" && haxe compile.hxml ) 2>&1 | tee -a ../build-logs/hxcpp-tools.log
+            else
+              echo "::warning::$hx/tools/$t/compile.hxml não existe; pulando"
+            fi
+          done
+
+      - name: Compilar o lime.ndll do Linux (o Lime via Git não traz)
+        shell: bash
+        working-directory: ${{ env.FUNKIN_DIR }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential libgl1-mesa-dev libglu1-mesa-dev \
+            libegl1-mesa-dev libasound2-dev libpulse-dev libdbus-1-dev libudev-dev \
+            libx11-dev libxext-dev libxi-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libxss-dev libxxf86vm-dev libxfixes-dev
+          lime_dir="$(haxelib libpath lime)"; lime_dir="${lime_dir%/}"
+          echo "Lime em: $lime_dir"
+          # os fontes nativos do Lime ficam em submódulos; se o haxelib não os baixou, baixa aqui
+          git -C "$lime_dir" submodule update --init --recursive 2>&1 | tail -n 5 || true
+          if [ ! -f "$lime_dir/ndll/Linux64/lime.ndll" ]; then
+            { haxelib run lime rebuild linux -64 -release \
+                || haxelib run lime rebuild cpp; } 2>&1 | tr '\r' '\n' | tee ../build-logs/lime-host-ndll.log
+          fi
+          test -f "$lime_dir/ndll/Linux64/lime.ndll" \
+            || { echo "::error::lime.ndll (Linux64) não foi gerado. Veja o artefato build-logs/lime-host-ndll.log"; exit 1; }
+          ls -lh "$lime_dir/ndll/Linux64/"
 
       - name: Configurar o Lime para Android
         shell: bash
